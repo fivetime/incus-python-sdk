@@ -12,8 +12,16 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 import base64
+import contextlib
+import datetime
+import hashlib
+import ipaddress
 import json
 import os
+import re
+import socket
+import ssl
+import threading
 from types import MappingProxyType
 from unittest import TestCase, mock
 from urllib import parse
@@ -21,8 +29,17 @@ from urllib import parse
 import pytest
 import requests
 import requests.adapters
+import requests.certs
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+from ws4py.client import WebSocketBaseClient
 
 from pylxd import client, exceptions
+
+CERT = os.path.join(os.path.dirname(__file__), "lxd.crt")
+KEY = os.path.join(os.path.dirname(__file__), "lxd.key")
 
 
 class TestClient(TestCase):
@@ -89,6 +106,46 @@ class TestClient(TestCase):
 
         self.assertEqual(expected, an_client.api._api_endpoint)
 
+    def test_create_endpoint_verify_false_ignores_saved_cert(self):
+        """An explicit verify=False is not replaced by a saved server cert."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            servercerts = os.path.join(tmpdir, "servercerts")
+            os.makedirs(servercerts)
+            cert_path = os.path.join(servercerts, "lxd.local.crt")
+            with open(cert_path, "w") as fd:
+                fd.write("dummy")
+
+            with mock.patch.object(client, "CERTS_PATH", tmpdir):
+                a_client = client.Client("https://lxd.local:8443", verify=False)
+
+        self.assertIs(a_client.api.session.verify, False)
+        self.assertNotIsInstance(
+            a_client.api.session.get_adapter("https://lxd.local:8443/1.0"),
+            client.LXDSSLAdapter,
+        )
+
+    def test_create_endpoint_verify_true_uses_saved_cert(self):
+        """verify=True discovers and uses an existing saved server cert."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            servercerts = os.path.join(tmpdir, "servercerts")
+            os.makedirs(servercerts)
+            cert_path = os.path.join(servercerts, "lxd.local.crt")
+            with open(cert_path, "w") as fd:
+                fd.write("dummy")
+
+            with mock.patch.object(client, "CERTS_PATH", tmpdir):
+                a_client = client.Client("https://lxd.local:8443", verify=True)
+
+        self.assertEqual(a_client.api.session.verify, cert_path)
+        self.assertIsInstance(
+            a_client.api.session.get_adapter("https://lxd.local:8443/1.0"),
+            client.LXDSSLAdapter,
+        )
+
     def test_create_endpoint_with_project(self):
         """Explicitly set the client endpoint."""
         response = mock.MagicMock(status_code=200)
@@ -136,10 +193,29 @@ class TestClient(TestCase):
 
     def test_connection_404(self):
         """If the endpoint 404s, an exception is raised."""
-        response = mock.MagicMock(status_code=404)
-        self.get.return_value = response
+        import requests_mock
 
-        self.assertRaises(exceptions.ClientConnectionFailed, client.Client)
+        self.get_patcher.stop()
+        with requests_mock.Mocker() as m:
+            m.get("http://lxd/1.0", status_code=404, json={"error": "not found"})
+            with self.assertRaises(exceptions.ClientConnectionFailed) as ctx:
+                client.Client("http://lxd")
+        self.assertEqual("not found", str(ctx.exception))
+
+    def test_connection_api_error(self):
+        """If the endpoint returns an API error, ClientConnectionFailed is raised."""
+        import requests_mock
+
+        self.get_patcher.stop()
+        with requests_mock.Mocker() as m:
+            m.get(
+                "http://lxd/1.0",
+                status_code=500,
+                json={"error": "internal server error"},
+            )
+            with self.assertRaises(exceptions.ClientConnectionFailed) as ctx:
+                client.Client("http://lxd")
+        self.assertEqual("internal server error", str(ctx.exception))
 
     def test_connection_failed(self):
         """If the connection fails, an exception is raised."""
@@ -380,9 +456,10 @@ class TestClient(TestCase):
 
         WebsocketClient.assert_called_once_with("ws://lxd.local", ssl_options=None)
 
+    @mock.patch.dict(os.environ, {"REQUESTS_CA_BUNDLE": "", "CURL_CA_BUNDLE": ""})
     def test_events_https(self):
         """An https compatible websocket client is returned."""
-        websocket_client = mock.Mock(resource=None)
+        websocket_client = mock.Mock(spec=client._LXDWebSocketBaseClient, resource=None)
         WebsocketClient = mock.Mock()
         WebsocketClient.return_value = websocket_client
         an_client = client.Client("https://lxd.local", cert=client.DEFAULT_CERTS)
@@ -391,10 +468,61 @@ class TestClient(TestCase):
         ssl_options = {
             "certfile": client.DEFAULT_CERTS.cert,
             "keyfile": client.DEFAULT_CERTS.key,
+            "cert_reqs": ssl.CERT_REQUIRED,
+            "ca_certs": requests.certs.where(),
         }
         WebsocketClient.assert_called_once_with(
             "wss://lxd.local", ssl_options=ssl_options
         )
+
+    @mock.patch.dict(os.environ, {"REQUESTS_CA_BUNDLE": "", "CURL_CA_BUNDLE": ""})
+    def test_events_https_uses_supplied_session_cert(self):
+        """A caller-supplied session's cert is used for WebSockets, ignoring cert=."""
+        session = requests.Session()
+        session.verify = False
+        session.cert = ("/session/client.crt", "/session/client.key")
+
+        an_client = client.Client(
+            "https://lxd.local",
+            cert=("/ignored/client.crt", "/ignored/client.key"),
+            session=session,
+        )
+
+        self.assertEqual(
+            {
+                "certfile": "/session/client.crt",
+                "keyfile": "/session/client.key",
+            },
+            an_client.ssl_options,
+        )
+
+    def test_events_protects_a_callers_websocket_class(self):
+        """A caller's ws4py class gets pylxd's TLS verification mixed in."""
+
+        class Mine(WebSocketBaseClient):
+            pass
+
+        an_client = client.Client("https://127.0.0.1:8443", verify=CERT)
+        ws_client = an_client.events(websocket_client=Mine)
+        ws_client.sock.close()
+
+        self.assertIsInstance(ws_client, Mine)
+        self.assertIsInstance(ws_client, client._LXDWebSocketBaseClient)
+
+    def test_events_refuses_a_client_it_cannot_protect(self):
+        """A factory hides the class, so verification cannot be mixed in."""
+        an_client = client.Client("https://127.0.0.1:8443", verify=CERT)
+
+        with self.assertRaises(exceptions.ClientConnectionFailed):
+            an_client.events(websocket_client=lambda url, **kwargs: mock.Mock())
+
+    def test_events_takes_any_client_when_nothing_is_verified(self):
+        an_client = client.Client("https://127.0.0.1:8443", verify=False)
+        ws_client = mock.Mock(resource=None)
+
+        returned = an_client.events(websocket_client=lambda url, **kwargs: ws_client)
+
+        self.assertIs(returned, ws_client)
 
     def test_events_type_filter(self):
         """The websocket client can filter events by type."""
@@ -434,6 +562,47 @@ class TestClient(TestCase):
                 self.assertEqual(expect_types, actual_types)
             else:
                 self.assertEqual(expect_resource.query, actual_resource.query)
+
+    def test_events_with_project(self):
+        """The websocket resource includes the configured project query parameter."""
+        response = mock.MagicMock(status_code=200)
+        response.json.return_value = {
+            "metadata": {
+                "auth": "trusted",
+                "api_extensions": ["projects"],
+            }
+        }
+        self.get.return_value = response
+
+        a_client = client.Client(project="prj")
+
+        ws_client = a_client.events()
+        self.assertEqual("/1.0/events?project=prj", ws_client.resource)
+
+        ws_client_all = a_client.events(event_types={client.EventType.All})
+        self.assertEqual("/1.0/events?project=prj", ws_client_all.resource)
+
+    def test_events_with_project_and_type_filter(self):
+        """The websocket resource includes both project and event type filters."""
+        response = mock.MagicMock(status_code=200)
+        response.json.return_value = {
+            "metadata": {
+                "auth": "trusted",
+                "api_extensions": ["projects"],
+            }
+        }
+        self.get.return_value = response
+
+        a_client = client.Client(project="prj")
+        ws_client = a_client.events(
+            event_types={client.EventType.Lifecycle, client.EventType.Operation}
+        )
+
+        parsed = parse.urlparse(ws_client.resource)
+        self.assertEqual("/1.0/events", parsed.path)
+        qdict = parse.parse_qs(parsed.query)
+        self.assertEqual(["prj"], qdict["project"])
+        self.assertEqual({"lifecycle", "operation"}, set(qdict["type"][0].split(",")))
 
     def test_resources(self):
         a_client = client.Client()
@@ -773,6 +942,24 @@ class TestGetSessionForUrl(TestCase):
             session.get_adapter("http+unix://"), requests.adapters.HTTPAdapter
         )
 
+    def test_unix_adapter_reuses_pool_across_paths_and_queries(self):
+        """Requests to different paths on one Unix socket share a single pool."""
+        adapter = client._UnixAdapter()
+        pool_a = adapter.get_connection(
+            "http+unix://%2Fvar%2Flib%2Flxd%2Funix.socket/1.0/instances"
+        )
+        pool_b = adapter.get_connection(
+            "http+unix://%2Fvar%2Flib%2Flxd%2Funix.socket/1.0/networks?recursion=1"
+        )
+        pool_other = adapter.get_connection(
+            "http+unix://%2Fvar%2Fsnap%2Flxd%2Fcommon%2Flxd%2Funix.socket/1.0"
+        )
+
+        self.assertIs(pool_a, pool_b)
+        self.assertIsNot(pool_a, pool_other)
+        self.assertEqual(2, len(adapter.pools))
+        adapter.close()
+
     def test_session_http(self):
         """HTTP nodes return the default requests session."""
         session = client.get_session_for_url("http://test.com")
@@ -794,6 +981,30 @@ class TestGetSessionForUrl(TestCase):
         """If verify is given, it's set on the Session."""
         session = client.get_session_for_url("http://test.com", verify=True)
         self.assertIs(session.verify, True)
+
+    def test_session_verify_default_keeps_tls_verification_enabled(self):
+        """Omitting verify or passing None keeps requests' verify=True default."""
+        import urllib3
+
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
+        }
+        url = "https://lxd.test:8443"
+        with mock.patch.dict(os.environ, env, clear=True):
+            for session in (
+                client.get_session_for_url(url),
+                client.get_session_for_url(url, verify=None),
+            ):
+                self.assertIs(session.verify, True)
+                merged = self._merged_settings(session, f"{url}/1.0")
+                self.assertIs(merged["verify"], True)
+                conn = urllib3.HTTPSConnectionPool("lxd.test", 8443)
+                adapter = session.get_adapter(f"{url}/1.0")
+                adapter.cert_verify(conn, f"{url}/1.0", merged["verify"], None)
+                self.assertEqual(conn.cert_reqs, "CERT_REQUIRED")
+                self.assertIsNotNone(conn.ca_certs)
 
     def _merged_settings(self, session, url="https://lxd.test:8443/1.0"):
         """Return the settings requests resolves for a request on session."""
@@ -853,6 +1064,117 @@ class TestGetSessionForUrl(TestCase):
         session.get("https://lxd.test:8443/1.0")
         self.assertIs(adapter.send.call_args.kwargs["verify"], False)
 
+    def _cert_fingerprint(self, cert_path):
+        """Return the SHA-256 hex digest of a PEM certificate file."""
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+
+        with open(cert_path, "rb") as fd:
+            cert = x509.load_pem_x509_certificate(fd.read())
+        return cert.fingerprint(hashes.SHA256()).hex()
+
+    def _run_path_session_request(self, verify_override=None, conn=None):
+        """Send a mocked request through a path-verified session's LXDSSLAdapter."""
+        import io
+
+        import urllib3
+
+        cert_path = os.path.join(os.path.dirname(__file__), "lxd.crt")
+        session = client.get_session_for_url("https://lxd.test:8443", verify=cert_path)
+        adapter = session.get_adapter("https://lxd.test:8443/1.0")
+        self.assertIsInstance(adapter, client.LXDSSLAdapter)
+
+        if conn is None:
+            conn = urllib3.HTTPSConnectionPool("lxd.test", 8443)
+        conn.urlopen = mock.Mock(
+            return_value=urllib3.HTTPResponse(
+                body=io.BytesIO(b""), status=200, preload_content=False
+            )
+        )
+
+        kwargs = {}
+        if verify_override is not None:
+            kwargs["verify"] = verify_override
+
+        with mock.patch.object(
+            adapter, "get_connection_with_tls_context", return_value=conn
+        ):
+            session.get("https://lxd.test:8443/1.0", **kwargs)
+        return conn, cert_path
+
+    def test_session_verify_path_pins_fingerprint(self):
+        """A session initialized with a cert path pins its SHA-256 fingerprint."""
+        conn, cert_path = self._run_path_session_request()
+        self.assertEqual(conn.assert_fingerprint, self._cert_fingerprint(cert_path))
+        self.assertEqual(conn.cert_reqs, "CERT_NONE")
+
+    def test_session_verify_path_override_pathlike(self):
+        """A request-level os.PathLike override pins that certificate's fingerprint."""
+        import datetime
+        import pathlib
+        import tempfile
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+
+        key = ec.generate_private_key(ec.SECP256R1())
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "override.test")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        override_cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(subject)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=5))
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .sign(key, hashes.SHA256())
+        )
+        override_pem = override_cert.public_bytes(serialization.Encoding.PEM)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            override_path = pathlib.Path(tmpdir) / "override.crt"
+            override_path.write_bytes(override_pem)
+            conn, session_cert_path = self._run_path_session_request(
+                verify_override=override_path
+            )
+            override_fp = self._cert_fingerprint(override_path)
+
+        session_fp = self._cert_fingerprint(session_cert_path)
+        self.assertNotEqual(override_fp, session_fp)
+        self.assertEqual(conn.assert_fingerprint, override_fp)
+        self.assertEqual(conn.cert_reqs, "CERT_NONE")
+
+    def test_session_verify_path_override_true(self):
+        """A request-level verify=True delegates to standard TLS verification."""
+        import urllib3
+
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
+        }
+        conn = urllib3.HTTPSConnectionPool("lxd.test", 8443)
+        conn.assert_fingerprint = "stale-fingerprint"
+        with mock.patch.dict(os.environ, env, clear=True):
+            self._run_path_session_request(verify_override=True, conn=conn)
+        self.assertIsNone(conn.assert_fingerprint)
+        self.assertEqual(conn.cert_reqs, "CERT_REQUIRED")
+        self.assertIsNotNone(conn.ca_certs)
+
+    def test_session_verify_path_override_false(self):
+        """A request-level verify=False disables verification without opening a fd."""
+        import urllib3
+
+        conn = urllib3.HTTPSConnectionPool("lxd.test", 8443)
+        conn.assert_fingerprint = "stale-fingerprint"
+        self._run_path_session_request(verify_override=False, conn=conn)
+        self.assertIsNone(conn.assert_fingerprint)
+        self.assertEqual(conn.cert_reqs, "CERT_NONE")
+        self.assertIsNone(conn.ca_certs)
+
 
 class TestWsExcludeOrigin:
     """Tests for pylxd.client._ws_exclude_origin."""
@@ -883,6 +1205,15 @@ class TestSetDefaultContentType:
             ({}, {}),
             ({"data": None}, {"data": None}),
             ({"json": {"a": 1}}, {"json": {"a": 1}}),
+            ({"data": b"", "json": {"a": 1}}, {"data": b"", "json": {"a": 1}}),
+            ({"data": "", "json": {"a": 1}}, {"data": "", "json": {"a": 1}}),
+            (
+                {"data": b""},
+                {
+                    "data": b"",
+                    "headers": {"Content-Type": "application/octet-stream"},
+                },
+            ),
             (
                 {"data": b"raw"},
                 {
@@ -942,11 +1273,405 @@ class TestSetDefaultContentType:
         request = requests.Request("POST", "http://lxd.test", **kwargs).prepare()
         assert request.headers["Content-Type"].startswith("multipart/form-data")
 
+    def test_empty_data_with_json_stays_json(self):
+        """requests sends application/json when data is falsy and json is given."""
+        kwargs = {"data": b"", "json": {"a": 1}}
+        client._set_default_content_type(kwargs)
+        assert "headers" not in kwargs
+        request = requests.Request("POST", "http://lxd.test", **kwargs).prepare()
+        assert request.headers["Content-Type"] == "application/json"
+        assert request.body == b'{"a": 1}'
+
     def test_does_not_mutate_caller_headers(self):
         headers = {"X-LXD-mode": "0644"}
         kwargs = {"data": b"raw", "headers": headers}
         client._set_default_content_type(kwargs)
         assert headers == {"X-LXD-mode": "0644"}
+
+
+class TestWsSslOptions:
+    """Tests for pylxd.client._ws_ssl_options."""
+
+    URL = "https://lxd.local:8443"
+    CA_VERIFIED = {"cert_reqs": ssl.CERT_REQUIRED}
+
+    @pytest.fixture(autouse=True)
+    def no_ca_bundle_in_environment(self, monkeypatch):
+        monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+        monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+
+    def options(self, verify):
+        session = client.get_session_for_url(self.URL, verify=verify)
+        return client._ws_ssl_options(session, self.URL)
+
+    def test_client_certificate_is_passed_through(self):
+        session = client.get_session_for_url(
+            self.URL, verify=False, cert=("client.crt", "client.key")
+        )
+        options = client._ws_ssl_options(session, self.URL)
+        assert options == {"certfile": "client.crt", "keyfile": "client.key"}
+
+    def test_combined_client_certificate_file_is_passed_through(self):
+        session = requests.Session()
+        session.verify = False
+        session.cert = "combined.pem"
+        options = client._ws_ssl_options(session, self.URL)
+        assert options == {"certfile": "combined.pem"}
+
+    def test_verify_path_pins_the_server_certificate(self):
+        """The pin is checked by pylxd: no cert_reqs is set."""
+        assert self.options(CERT) == {"ca_certs": CERT}
+
+    def test_verify_true_uses_the_ca_bundle_requests_uses(self):
+        expected = {**self.CA_VERIFIED, "ca_certs": requests.certs.where()}
+        assert self.options(True) == expected
+
+    def test_ca_bundle_from_the_environment(self, monkeypatch):
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/etc/ca.pem")
+        expected = {**self.CA_VERIFIED, "ca_certs": "/etc/ca.pem"}
+        assert self.options(True) == expected
+
+    def test_ca_bundle_on_a_caller_supplied_session_is_not_a_pin(self):
+        """Without LXDSSLAdapter, requests reads a path as a CA bundle."""
+        session = requests.Session()
+        session.verify = "/etc/ca.pem"
+        expected = {**self.CA_VERIFIED, "ca_certs": "/etc/ca.pem"}
+        assert client._ws_ssl_options(session, self.URL) == expected
+
+    def test_verify_none_defaults_to_ca_verification(self):
+        """get_session_for_url(url, verify=None) retains verify=True."""
+        expected = {**self.CA_VERIFIED, "ca_certs": requests.certs.where()}
+        assert self.options(None) == expected
+
+    @pytest.mark.parametrize("verify", [False, None])
+    def test_falsy_verify_opts_out(self, verify):
+        """requests skips verification for None as well as for False."""
+        session = requests.Session()
+        session.verify = verify
+        assert client._ws_ssl_options(session, self.URL) == {}
+
+
+class TestLXDWebSocketBaseClient:
+    """Tests for pylxd.client._LXDWebSocketBaseClient."""
+
+    PINNED = {"ca_certs": CERT}
+    with open(CERT) as fd:
+        PEER = ssl.PEM_cert_to_DER_cert(fd.read())
+
+    @staticmethod
+    def connected(ssl_options, peer_cert, scheme="wss"):
+        """Return a client that looks as if its TLS handshake just finished."""
+        ws = client._LXDWebSocketBaseClient(
+            f"{scheme}://127.0.0.1:8443", ssl_options=ssl_options
+        )
+        ws.sock.close()
+        ws.sock = mock.Mock()
+        ws.sock.getpeercert.return_value = peer_cert
+        ws._is_secure = scheme == "wss"
+        return ws
+
+    def test_pinned_certificate_is_accepted(self):
+        ws = self.connected(self.PINNED, self.PEER)
+        ws._write(b"handshake")
+        ws._write(b"frame")
+        assert ws.sock.sendall.call_count == 2
+        ws.sock.getpeercert.assert_called_once_with(binary_form=True)
+
+    @pytest.mark.parametrize("peer_cert", [b"another certificate", None])
+    def test_other_certificate_is_refused_before_anything_is_sent(self, peer_cert):
+        ws = self.connected(self.PINNED, peer_cert)
+        sock = ws.sock
+        with pytest.raises(exceptions.ClientConnectionFailed):
+            ws._write(b"GET /1.0/operations/x/websocket?secret=hunter2")
+        sock.sendall.assert_not_called()
+        sock.close.assert_called_once_with()
+        assert ws.sock is None
+
+    @pytest.mark.parametrize(
+        "ssl_options",
+        [
+            {},  # verification declined
+            {"cert_reqs": ssl.CERT_REQUIRED, "ca_certs": CERT},  # done in TLS handshake
+        ],
+    )
+    def test_no_fingerprint_check_without_a_pin(self, ssl_options):
+        ws = self.connected(ssl_options, b"another certificate")
+        ws._write(b"handshake")
+        ws.sock.getpeercert.assert_not_called()
+        ws.sock.sendall.assert_called_once_with(b"handshake")
+
+    def test_plain_ws_has_no_peer_certificate_to_check(self):
+        ws = self.connected(self.PINNED, None, scheme="ws")
+        ws._write(b"handshake")
+        ws.sock.getpeercert.assert_not_called()
+        ws.sock.sendall.assert_called_once_with(b"handshake")
+
+    def test_origin_header_is_excluded_from_handshake(self):
+        ws = self.connected(None, None)
+        assert ws.exclude_headers == ["origin"]
+        assert all(h.lower() != "origin" for h, _ in ws.handshake_headers)
+
+    def test_connect_wss_verifies_with_ca_bundle_and_skips_ws4py_tls(self):
+        ws = self.connected(
+            {
+                "certfile": "client.crt",
+                "keyfile": "client.key",
+                "cert_reqs": ssl.CERT_REQUIRED,
+                "ca_certs": "/etc/ca.pem",
+            },
+            None,
+        )
+        raw_sock = ws.sock
+        seen_schemes = []
+        with (
+            mock.patch("pylxd.client.ssl.create_default_context") as create_ctx,
+            mock.patch.object(
+                WebSocketBaseClient,
+                "connect",
+                autospec=True,
+                side_effect=lambda self_ws: seen_schemes.append(self_ws.scheme),
+            ),
+        ):
+            ws.connect()
+
+        create_ctx.assert_called_once_with(cafile="/etc/ca.pem")
+        ctx = create_ctx.return_value
+        assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain.assert_called_once_with("client.crt", "client.key")
+        ctx.wrap_socket.assert_called_once_with(raw_sock, server_hostname="127.0.0.1")
+        assert seen_schemes == ["ws"]
+        assert ws.scheme == "wss"
+        assert ws._is_secure is True
+
+    def test_connect_wss_without_cert_reqs_uses_unverified_context(self):
+        ws = self.connected(self.PINNED, self.PEER)
+        with (
+            mock.patch("pylxd.client.ssl.SSLContext") as MockCtx,
+            mock.patch.object(WebSocketBaseClient, "connect"),
+        ):
+            ws.connect()
+
+        MockCtx.assert_called_once_with(ssl.PROTOCOL_TLS_CLIENT)
+        ctx = MockCtx.return_value
+        assert ctx.check_hostname is False
+        assert ctx.verify_mode == ssl.CERT_NONE
+        assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain.assert_not_called()
+        assert ws.scheme == "wss"
+
+    def test_connect_plain_ws_delegates_to_super(self):
+        ws = self.connected(None, None, scheme="ws")
+        with mock.patch.object(WebSocketBaseClient, "connect") as super_connect:
+            ws.connect()
+        super_connect.assert_called_once_with()
+
+    def test_connect_wss_accepts_a_ca_directory(self, tmp_path):
+        ws = self.connected(
+            {"cert_reqs": ssl.CERT_REQUIRED, "ca_certs": str(tmp_path)}, None
+        )
+        with (
+            mock.patch("pylxd.client.ssl.create_default_context") as create_ctx,
+            mock.patch.object(WebSocketBaseClient, "connect"),
+        ):
+            ws.connect()
+
+        create_ctx.assert_called_once_with(capath=str(tmp_path))
+
+    def test_connect_wss_closes_the_socket_when_it_fails(self):
+        ws = self.connected(self.PINNED, self.PEER)
+        with (
+            mock.patch("pylxd.client.ssl.SSLContext") as MockCtx,
+            mock.patch.object(
+                WebSocketBaseClient, "connect", side_effect=OSError("refused")
+            ),
+        ):
+            with pytest.raises(OSError):
+                ws.connect()
+
+        MockCtx.return_value.wrap_socket.return_value.close.assert_called_once_with()
+        assert ws.sock is None
+        assert ws.scheme == "wss"
+
+    def test_connect_wss_loads_combined_cert_file(self):
+        ws = self.connected({"certfile": "combined.pem"}, None)
+        with (
+            mock.patch("pylxd.client.ssl.SSLContext") as MockCtx,
+            mock.patch.object(WebSocketBaseClient, "connect"),
+        ):
+            ws.connect()
+
+        MockCtx.return_value.load_cert_chain.assert_called_once_with(
+            "combined.pem", None
+        )
+
+    @pytest.mark.parametrize("failing_method", ["load_cert_chain", "wrap_socket"])
+    def test_connect_wss_closes_the_socket_when_tls_setup_fails(self, failing_method):
+        ws = self.connected(
+            {"certfile": "client.crt", "keyfile": "client.key", **self.PINNED},
+            self.PEER,
+        )
+        raw_sock = ws.sock
+        with mock.patch("pylxd.client.ssl.SSLContext") as MockCtx:
+            getattr(MockCtx.return_value, failing_method).side_effect = ssl.SSLError(
+                "tls setup failed"
+            )
+            with pytest.raises(ssl.SSLError):
+                ws.connect()
+
+        raw_sock.close.assert_called_once_with()
+        assert ws.sock is None
+        assert ws.scheme == "wss"
+
+
+def self_signed(directory, name, san):
+    """Write a self-signed certificate valid for `san`.
+
+    :returns: The paths of the certificate and of its key.
+    """
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(x509.SubjectAlternativeName([san]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    certfile, keyfile = directory / f"{name}.crt", directory / f"{name}.key"
+    certfile.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    keyfile.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    return str(certfile), str(keyfile)
+
+
+@contextlib.contextmanager
+def tls_server(certfile, keyfile):
+    """Serve one websocket handshake over TLS on the loopback.
+
+    Yields the port and the list of what the client sent after the TLS
+    handshake, which stays empty if the client refused the certificate.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certfile, keyfile)
+    received = []
+
+    def serve():
+        try:
+            conn, _ = listener.accept()
+            with context.wrap_socket(conn, server_side=True) as tls:
+                request = tls.recv(4096)
+                received.append(request)
+                key = re.search(rb"Sec-WebSocket-Key: (\S+)", request)
+                if key:
+                    accept = base64.b64encode(
+                        hashlib.sha1(
+                            key.group(1) + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                        ).digest()
+                    )
+                    tls.sendall(
+                        b"HTTP/1.1 101 Switching Protocols\r\n"
+                        b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                        b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+                    )
+        except OSError:
+            pass  # The client refused the certificate or hung up.
+
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(5)
+        thread = threading.Thread(target=serve)
+        thread.start()
+        try:
+            yield listener.getsockname()[1], received
+        finally:
+            thread.join()
+
+
+class TestWebsocketTLS:
+    """The websocket clients against a real TLS server on the loopback."""
+
+    LOOPBACK = x509.IPAddress(ipaddress.ip_address("127.0.0.1"))
+    SECRET = b"secret=hunter2"
+
+    @classmethod
+    def connect(cls, ws):
+        """Run the handshake that would hand the operation secret to the peer."""
+        ws.resource = "/1.0/operations/x/websocket?" + cls.SECRET.decode()
+        ws.sock.settimeout(5)
+        try:
+            ws.connect()
+        finally:
+            if ws.sock:
+                ws.sock.close()
+
+    @classmethod
+    def connect_to(cls, port, ssl_options):
+        cls.connect(
+            client._LXDWebSocketBaseClient(
+                f"wss://127.0.0.1:{port}", ssl_options=ssl_options
+            )
+        )
+
+    def test_pinned_certificate_connects_whatever_the_hostname(self):
+        """lxd.crt names no host, as a pinned LXD certificate need not."""
+        with tls_server(CERT, KEY) as (port, received):
+            self.connect_to(port, {"ca_certs": CERT})
+        assert self.SECRET in received[0]
+
+    def test_pinned_certificate_refuses_another_before_sending(self, tmp_path):
+        impostor = self_signed(tmp_path, "impostor", self.LOOPBACK)
+        with tls_server(*impostor) as (port, received):
+            with pytest.raises(exceptions.ClientConnectionFailed):
+                self.connect_to(port, {"ca_certs": CERT})
+        assert not b"".join(received)
+
+    def test_pinned_certificate_is_checked_on_a_callers_class(self, tmp_path):
+        """Client.events() protects a plain ws4py client class."""
+        impostor = self_signed(tmp_path, "impostor", self.LOOPBACK)
+        response = mock.MagicMock(status_code=200)
+        response.json.return_value = {"metadata": {"auth": "trusted"}}
+        with tls_server(*impostor) as (port, received):
+            with mock.patch("pylxd.client._APINode.get", return_value=response):
+                an_client = client.Client(f"https://127.0.0.1:{port}", verify=CERT)
+            ws = an_client.events(websocket_client=WebSocketBaseClient)
+            with pytest.raises(exceptions.ClientConnectionFailed):
+                self.connect(ws)
+        assert not b"".join(received)
+
+    def test_ca_verified_certificate_connects(self, tmp_path):
+        cert, key = self_signed(tmp_path, "server", self.LOOPBACK)
+        with tls_server(cert, key) as (port, received):
+            self.connect_to(port, {"cert_reqs": ssl.CERT_REQUIRED, "ca_certs": cert})
+        assert self.SECRET in received[0]
+
+    def test_ca_verification_refuses_an_untrusted_certificate(self, tmp_path):
+        trusted, _ = self_signed(tmp_path, "trusted", self.LOOPBACK)
+        impostor = self_signed(tmp_path, "impostor", self.LOOPBACK)
+        with tls_server(*impostor) as (port, received):
+            with pytest.raises(ssl.SSLCertVerificationError):
+                self.connect_to(
+                    port, {"cert_reqs": ssl.CERT_REQUIRED, "ca_certs": trusted}
+                )
+        assert not b"".join(received)
+
+    def test_ca_verification_refuses_another_hostname(self, tmp_path):
+        cert, key = self_signed(tmp_path, "elsewhere", x509.DNSName("lxd-host"))
+        with tls_server(cert, key) as (port, received):
+            with pytest.raises(ssl.SSLCertVerificationError):
+                self.connect_to(
+                    port, {"cert_reqs": ssl.CERT_REQUIRED, "ca_certs": cert}
+                )
+        assert not b"".join(received)
 
 
 class TestIsAToken(TestCase):

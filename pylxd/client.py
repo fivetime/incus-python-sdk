@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
 import socket
+import ssl
 from collections.abc import Mapping
 from enum import Enum
 from typing import Any, NamedTuple, cast
@@ -26,6 +28,7 @@ from urllib import parse
 
 import requests
 import requests.adapters
+import requests.certs
 import urllib3
 import urllib3.connection
 from cryptography import x509
@@ -108,13 +111,15 @@ class _UnixAdapter(requests.adapters.HTTPAdapter):
     def get_connection(
         self, url: str, proxies: dict[str, str] | None = None
     ) -> _UnixSocketHTTPConnectionPool:
+        parsed = parse.urlparse(url)
+        socket_url = f"{parsed.scheme}://{parsed.netloc}"
         with self.pools.lock:
-            conn = self.pools.get(url)
+            conn = self.pools.get(socket_url)
             if conn:
                 return conn
 
-            conn = _UnixSocketHTTPConnectionPool(url)
-            self.pools[url] = conn
+            conn = _UnixSocketHTTPConnectionPool(socket_url)
+            self.pools[socket_url] = conn
 
         return conn
 
@@ -143,15 +148,20 @@ class LXDSSLAdapter(requests.adapters.HTTPAdapter):
         self,
         conn: urllib3.HTTPSConnectionPool,
         url: str,
-        verify: bool | str,
+        verify: bool | str | os.PathLike[str],
         cert: str | tuple[str, str] | None,
     ):
-        with open(verify, "rb") as fd:
-            servercert = x509.load_pem_x509_certificate(fd.read())
-            fingerprint = servercert.fingerprint(hashes.SHA256())
+        if isinstance(verify, (str, os.PathLike)):
+            with open(verify, "rb") as fd:
+                servercert = x509.load_pem_x509_certificate(fd.read())
+                fingerprint = servercert.fingerprint(hashes.SHA256())
 
-        conn.assert_fingerprint = "".join([f"{i:02x}" for i in fingerprint])
-        super().cert_verify(conn, url, False, cert)
+            conn.assert_fingerprint = "".join([f"{i:02x}" for i in fingerprint])
+            super().cert_verify(conn, url, False, cert)
+            return
+
+        conn.assert_fingerprint = None
+        super().cert_verify(conn, url, verify, cert)
 
 
 class _Session(requests.Session):
@@ -184,9 +194,8 @@ def get_session_for_url(
         session.mount(DEFAULT_SCHEME, _UnixAdapter())
     else:
         session.cert = cert
-        # requests accepts None at runtime but its hints do not; None is kept
-        # as the default for backward compatibility.
-        session.verify = verify  # type: ignore[assignment]
+        if verify is not None:
+            session.verify = verify
 
         if isinstance(verify, str):
             session.mount(url, LXDSSLAdapter())
@@ -422,6 +431,8 @@ def _set_default_content_type(kwargs):
     data = kwargs.get("data")
     if data is None or isinstance(data, (Mapping, list, tuple)):
         return
+    if not data and kwargs.get("json") is not None:
+        return
     if kwargs.get("files"):
         return
 
@@ -432,7 +443,123 @@ def _set_default_content_type(kwargs):
     kwargs["headers"] = {**headers, "Content-Type": "application/octet-stream"}
 
 
-class _WebsocketClient(WebSocketBaseClient):
+def _ws_ssl_options(session: requests.Session, url: str) -> dict[str, Any]:
+    """Translate the TLS settings `session` uses for `url` into WebSocket options.
+
+    Settings are read the way requests reads them, ``REQUESTS_CA_BUNDLE``
+    included, so HTTP and WebSocket connections accept and refuse the same
+    servers. With ``cert_reqs``, ``ca_certs`` is a CA bundle verified during
+    the TLS handshake; without ``cert_reqs``, ``ca_certs`` is a server
+    certificate pinned by :class:`LXDSSLAdapter` and matched by fingerprint in
+    :class:`_LXDWebSocketBaseClient`.
+    """
+    options: dict[str, Any] = {}
+    if isinstance(session.cert, str):
+        options["certfile"] = session.cert
+    elif session.cert:
+        options["certfile"], options["keyfile"] = session.cert
+
+    verify = session.merge_environment_settings(url, {}, None, None, None)["verify"]
+    # A falsy verify, None as well as False, makes requests skip verification.
+    if (
+        isinstance(verify, str)
+        and verify
+        and isinstance(session.get_adapter(url), LXDSSLAdapter)
+    ):
+        options["ca_certs"] = verify
+    elif verify:
+        options["cert_reqs"] = ssl.CERT_REQUIRED
+        options["ca_certs"] = (
+            verify if isinstance(verify, str) else requests.certs.where()
+        )
+    return options
+
+
+class _LXDWebSocketBaseClient(WebSocketBaseClient):
+    """Base class for pylxd's WebSocket clients.
+
+    Strips the ``Origin`` header, wraps ``wss://`` sockets with
+    :class:`ssl.SSLContext` directly (so ws4py < 0.6.0 and Python 3.12+ work
+    without ``ssl.wrap_socket``), and checks a pinned server certificate's
+    SHA-256 fingerprint before sending the WebSocket handshake.
+    """
+
+    _is_secure = False
+    _peer_verified = False
+
+    def __init__(self, *args, **kwargs):
+        _ws_exclude_origin(kwargs)
+        excluded = [h.lower() for h in kwargs.pop("exclude_headers")]
+        super().__init__(*args, **kwargs)
+        self.exclude_headers = excluded
+
+    @property
+    def handshake_headers(self):
+        return [
+            (h, v)
+            for h, v in super().handshake_headers
+            if h.lower() not in self.exclude_headers
+        ]
+
+    def connect(self):
+        if self.scheme == "wss":
+            try:
+                if "cert_reqs" in self.ssl_options:
+                    ca_certs = self.ssl_options["ca_certs"]
+                    # Like requests, accept a directory of CA certificates too.
+                    if os.path.isdir(ca_certs):
+                        context = ssl.create_default_context(capath=ca_certs)
+                    else:
+                        context = ssl.create_default_context(cafile=ca_certs)
+                else:
+                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    context.check_hostname = False
+                    context.verify_mode = ssl.CERT_NONE
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
+                if "certfile" in self.ssl_options:
+                    context.load_cert_chain(
+                        self.ssl_options["certfile"],
+                        self.ssl_options.get("keyfile"),
+                    )
+                self.sock = context.wrap_socket(self.sock, server_hostname=self.host)
+                self._is_secure = True
+                self.scheme = "ws"
+                return super().connect()
+            except Exception:
+                self.close_connection()
+                raise
+            finally:
+                self.scheme = "wss"
+        return super().connect()
+
+    def _write(self, b):
+        # The first write is the WebSocket handshake request, which carries
+        # the operation secret. The TLS handshake has completed by then, so
+        # the peer certificate is available and nothing has been sent yet.
+        if self._is_secure and not self._peer_verified:
+            self._verify_peer_certificate()
+            self._peer_verified = True
+        super()._write(b)
+
+    def _verify_peer_certificate(self):
+        """Match the peer against the pinned server certificate, if any."""
+        pinned = self.ssl_options.get("ca_certs")
+        if not pinned or "cert_reqs" in self.ssl_options:
+            return
+
+        with open(pinned, "rb") as fd:
+            expected = x509.load_pem_x509_certificate(fd.read()).fingerprint(
+                hashes.SHA256()
+            )
+        peer = hashlib.sha256(self.sock.getpeercert(binary_form=True) or b"").digest()
+        if peer != expected:
+            self.close_connection()
+            raise exceptions.ClientConnectionFailed(
+                f"Server certificate does not match the one pinned in {pinned}"
+            )
+
+
+class _WebsocketClient(_LXDWebSocketBaseClient):
     """A basic websocket client for the LXD API.
 
     This client is intentionally barebones, and serves
@@ -440,10 +567,6 @@ class _WebsocketClient(WebSocketBaseClient):
     all json messages to a messages attribute, which can
     then be read are parsed.
     """
-
-    def __init__(self, *args, **kwargs):
-        _ws_exclude_origin(kwargs)
-        super().__init__(*args, **kwargs)
 
     def handshake_ok(self):
         self.messages = []
@@ -553,9 +676,10 @@ class Client:
         :param version: (optional): API version string to use with LXD
         :param cert: (optional): A tuple of (cert, key) to use with
             the http socket for client authentication
-        :param verify: (optional): Either a boolean, in which case it controls
-            whether we verify the server's TLS certificate, or a string, in
-            which case it must be a path to a CA bundle to use.
+        :param verify: (optional): Either a boolean controlling standard TLS
+            certificate and hostname verification against trusted CAs, or a
+            string path to a PEM-encoded server certificate whose SHA-256
+            fingerprint is pinned via :class:`LXDSSLAdapter` (not a CA bundle).
             Defaults to ``True``.
         :param timeout: (optional) How long to wait for the server to send
             data before giving up, as a float, or a :ref:`(connect timeout,
@@ -563,7 +687,10 @@ class Client:
         :param project: (optional) Name of the LXD project to interact with.
         :param session: (optional) A requests.Session to use for
             interactions with the endpoint. If given, cert and verify
-            arguments are ignored - see get_session_for_url().
+            arguments are ignored - see get_session_for_url(). For standard
+            CA-bundle verification instead of single-certificate fingerprint
+            pinning, pass a plain :class:`requests.Session` with
+            ``session.verify`` set to the CA bundle path.
         """
 
         self.project = project
@@ -583,7 +710,7 @@ class Client:
                     cert = DEFAULT_CERTS
 
                 # Try to use an existing server certificate if one exists
-                if isinstance(verify, bool) and endpoint.startswith("https://"):
+                if verify is True and endpoint.startswith("https://"):
                     no_proto = re.sub(r"^https://\[?", "", endpoint)
                     remote = re.sub(r"]?(:[0-9]+)?$", "", no_proto)
                     remote_cert_path = os.path.join(
@@ -605,21 +732,17 @@ class Client:
         self.api = _APINode(
             f"{endpoint}/{version}", session, timeout=timeout, project=project
         )
-        use_ssl = self.api.scheme == "https" and self.cert
         self.ssl_options = (
-            {"certfile": self.cert[0], "keyfile": self.cert[1]}
-            if use_ssl and self.cert
-            else None
+            _ws_ssl_options(session, endpoint) if self.api.scheme == "https" else None
         )
 
         # Verify the connection is valid.
         try:
             response = self.api.get()
-            if response.status_code != 200:
-                raise exceptions.ClientConnectionFailed()
             self.host_info = response.json()["metadata"]
 
         except (
+            exceptions.LXDAPIException,
             requests.exceptions.ConnectionError,
             requests.exceptions.InvalidURL,
         ) as e:
@@ -746,7 +869,9 @@ class Client:
         of events as they occur.
 
         :param websocket_client: Optional websocket client can be specified for
-         implementation-specific handling of events as they occur.
+         implementation-specific handling of events as they occur. A subclass
+         of ``ws4py.client.WebSocketBaseClient`` gets the client's TLS
+         verification and ``Origin`` header policy applied to it.
         :type websocket_client: ws4py.client import WebSocketBaseClient
 
         :param event_types: Optional set of event types to propagate. Omit this
@@ -755,24 +880,48 @@ class Client:
 
         :returns: instance of the websocket client
         :rtype: Option[_WebsocketClient(), `websocket_client`]
+        :raises: :class:`pylxd.exceptions.ClientConnectionFailed` if the server
+         certificate has to be verified and `websocket_client` is not such a
+         subclass.
         """
         if websocket_client is None:
             websocket_client = _WebsocketClient
+        elif (
+            isinstance(websocket_client, type)
+            and issubclass(websocket_client, WebSocketBaseClient)
+            and not issubclass(websocket_client, _LXDWebSocketBaseClient)
+        ):
+            # A caller's class knows nothing about pylxd's TLS verification.
+            websocket_client = cast(
+                type[WebSocketBaseClient],
+                type(
+                    websocket_client.__name__,
+                    (_LXDWebSocketBaseClient, websocket_client),
+                    {},
+                ),
+            )
 
         client = websocket_client(self.websocket_url, ssl_options=self.ssl_options)
+        if (self.ssl_options or {}).get("ca_certs") and not isinstance(
+            client, _LXDWebSocketBaseClient
+        ):
+            # For instance a factory function, which hides the class.
+            raise exceptions.ClientConnectionFailed(
+                "websocket_client must be a ws4py WebSocketBaseClient subclass "
+                "for the server certificate to be verified"
+            )
         parsed = parse.urlparse(self.api.events._api_endpoint)
 
         resource = parsed.path
         query: dict[str, Any] = parse.parse_qs(parsed.query)
-
         if self.project is not None:
             query["project"] = self.project
 
         if event_types and EventType.All not in event_types:
-            query.update({"type": ",".join(t.value for t in event_types)})
+            query["type"] = ",".join(t.value for t in event_types)
 
         if query:
-            resource = f"{resource}?{parse.urlencode(query)}"
+            resource = f"{resource}?{parse.urlencode(query, doseq=True)}"
 
         client.resource = resource
 
