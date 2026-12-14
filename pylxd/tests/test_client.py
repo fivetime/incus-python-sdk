@@ -15,6 +15,7 @@ import base64
 import contextlib
 import datetime
 import hashlib
+import http.server
 import ipaddress
 import json
 import os
@@ -959,6 +960,64 @@ class TestGetSessionForUrl(TestCase):
         self.assertIsNot(pool_a, pool_other)
         self.assertEqual(2, len(adapter.pools))
         adapter.close()
+
+    def _requests_over_one_session(self, idle):
+        """Send two requests, idle seconds apart; return the connections used."""
+        connections = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                connections.append(self.client_address)
+                super().setup()
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_port}"
+        session = client.get_session_for_url(url)
+        session.trust_env = False
+        try:
+            with mock.patch("pylxd.client.time") as clock:
+                for now in (100, 100 + idle):
+                    clock.monotonic.return_value = now
+                    self.assertEqual({}, session.get(url).json())
+        finally:
+            session.close()
+            server.shutdown()
+            server.server_close()
+            thread.join()
+        return connections
+
+    def test_recent_connection_is_reused(self):
+        """A connection that was used a moment ago serves the next request."""
+        idle = client.MAX_IDLE_CONNECTION_AGE - 1
+        self.assertEqual(1, len(self._requests_over_one_session(idle)))
+
+    def test_idle_connection_is_replaced(self):
+        """A connection the server may be closing is not used again."""
+        idle = client.MAX_IDLE_CONNECTION_AGE
+        self.assertEqual(2, len(self._requests_over_one_session(idle)))
+
+    def test_every_transport_limits_idle_connections(self):
+        """The Unix socket, HTTP and HTTPS pools all limit idle connections."""
+        unix = client._UnixAdapter().get_connection("http+unix://%2Fa.socket/1.0")
+        self.assertIsInstance(unix, client._IdleLimitMixin)
+        for adapter in (client._HTTPAdapter(), client.LXDSSLAdapter()):
+            for url in ("http://test.com", "https://test.com"):
+                pool = adapter.poolmanager.connection_from_url(url)
+                self.assertIsInstance(pool, client._IdleLimitMixin)
 
     def test_session_http(self):
         """HTTP nodes return the default requests session."""
