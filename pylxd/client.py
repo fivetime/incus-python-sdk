@@ -21,6 +21,7 @@ import os
 import re
 import socket
 import ssl
+import time
 from collections.abc import Mapping
 from enum import Enum
 from typing import Any, NamedTuple, cast
@@ -62,6 +63,10 @@ DEFAULT_CERTS = Cert(
 
 DEFAULT_SCHEME = "http+unix://"
 SOCKET_CONNECTION_TIMEOUT = 60
+# The server closes a connection that has been idle for 30 seconds. Reusing one
+# at that moment loses the request: "Remote end closed connection without
+# response". Stop reusing a connection well before that.
+MAX_IDLE_CONNECTION_AGE = 15
 
 
 class EventType(Enum):
@@ -90,7 +95,44 @@ class _UnixSocketHTTPConnection(urllib3.connection.HTTPConnection):
         self.sock = sock
 
 
-class _UnixSocketHTTPConnectionPool(urllib3.HTTPConnectionPool):
+class _IdleLimitMixin:
+    """Connection pool that reconnects instead of reusing a long-idle connection."""
+
+    def _put_conn(self, conn):
+        if conn is not None:
+            conn._pylxd_idle_since = time.monotonic()
+        super()._put_conn(conn)
+
+    def _get_conn(self, timeout=None):
+        conn = super()._get_conn(timeout)
+        idle_since = getattr(conn, "_pylxd_idle_since", None)
+        if (
+            idle_since is not None
+            and time.monotonic() - idle_since >= MAX_IDLE_CONNECTION_AGE
+        ):
+            # A closed connection object reconnects on its next request.
+            conn.close()
+        return conn
+
+
+class _HTTPConnectionPool(_IdleLimitMixin, urllib3.HTTPConnectionPool):
+    pass
+
+
+class _HTTPSConnectionPool(_IdleLimitMixin, urllib3.HTTPSConnectionPool):
+    pass
+
+
+class _HTTPAdapter(requests.adapters.HTTPAdapter):
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _HTTPConnectionPool,
+            "https": _HTTPSConnectionPool,
+        }
+
+
+class _UnixSocketHTTPConnectionPool(_IdleLimitMixin, urllib3.HTTPConnectionPool):
     def __init__(self, socket_path: str):
         super().__init__("localhost")
         self.socket_path = socket_path
@@ -143,7 +185,7 @@ class _UnixAdapter(requests.adapters.HTTPAdapter):
         self.pools.clear()
 
 
-class LXDSSLAdapter(requests.adapters.HTTPAdapter):
+class LXDSSLAdapter(_HTTPAdapter):
     def cert_verify(
         self,
         conn: urllib3.HTTPSConnectionPool,
@@ -197,6 +239,8 @@ def get_session_for_url(
         if verify is not None:
             session.verify = verify
 
+        session.mount("http://", _HTTPAdapter())
+        session.mount("https://", _HTTPAdapter())
         if isinstance(verify, str):
             session.mount(url, LXDSSLAdapter())
     return session
